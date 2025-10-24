@@ -1,0 +1,420 @@
+import React, { useState, useEffect, useRef } from 'react';
+import { Calendar, MapPin, Clock, Plus, X, Share2, LogIn, LogOut, RefreshCw } from 'lucide-react';
+
+// YOU NEED TO REPLACE THIS WITH YOUR OWN GOOGLE CLIENT ID
+// Instructions at bottom of file
+const GOOGLE_CLIENT_ID = '48052476299-ebdk8mls7uigcvos3iju51r5veb92vla.apps.googleusercontent.com';
+const GOOGLE_API_KEY = 'AIzaSyBNLrJhOMz6idD05pzfn5lhA-TAw-mAZCU';
+
+const DailyPlanner = () => {
+  const [selectedDate, setSelectedDate] = useState(0);
+  const [events, setEvents] = useState({ 0: [], 1: [], 2: [] });
+  const [isSignedIn, setIsSignedIn] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [showShareModal, setShowShareModal] = useState(false);
+  const [shareLink, setShareLink] = useState('');
+  const [gapiReady, setGapiReady] = useState(false);
+  
+  const mapRef = useRef(null);
+  const googleMapRef = useRef(null);
+  const markersRef = useRef([]);
+  const tokenClientRef = useRef(null);
+  const accessTokenRef = useRef(null);
+
+  const getDates = () => {
+    const dates = [];
+    const today = new Date();
+    for (let i = 0; i < 3; i++) {
+      const date = new Date(today);
+      date.setDate(today.getDate() + i);
+      dates.push(date);
+    }
+    return dates;
+  };
+
+  const dates = getDates();
+
+  useEffect(() => {
+    const gisScript = document.createElement('script');
+    gisScript.src = 'https://accounts.google.com/gsi/client';
+    gisScript.async = true;
+    gisScript.defer = true;
+    document.head.appendChild(gisScript);
+
+    const gapiScript = document.createElement('script');
+    gapiScript.src = 'https://apis.google.com/js/api.js';
+    gapiScript.async = true;
+    gapiScript.defer = true;
+    gapiScript.onload = () => {
+      window.gapi.load('client', initializeGapiClient);
+    };
+    document.head.appendChild(gapiScript);
+
+    const mapsScript = document.createElement('script');
+    mapsScript.src = `https://maps.googleapis.com/maps/api/js?key=${GOOGLE_API_KEY}&libraries=places,geometry`;
+    mapsScript.async = true;
+    mapsScript.onload = initMap;
+    document.head.appendChild(mapsScript);
+  }, []);
+
+  const initializeGapiClient = async () => {
+    try {
+      await window.gapi.client.init({
+        apiKey: GOOGLE_API_KEY,
+        discoveryDocs: ['https://www.googleapis.com/discovery/v1/apis/calendar/v3/rest'],
+      });
+      setGapiReady(true);
+    } catch (error) {
+      console.error('Error initializing GAPI:', error);
+    }
+  };
+
+  const initMap = () => {
+    if (!mapRef.current || !window.google) return;
+    googleMapRef.current = new window.google.maps.Map(mapRef.current, {
+      center: { lat: 37.7749, lng: -122.4194 },
+      zoom: 12,
+    });
+  };
+
+  const handleSignIn = () => {
+    if (!window.google || !window.google.accounts) {
+      alert('Google Sign-In not loaded yet. Please wait a moment and try again.');
+      return;
+    }
+
+    if (GOOGLE_CLIENT_ID.includes('YOUR_GOOGLE_CLIENT_ID')) {
+      alert('Please set up your Google Client ID first!\n\nSee instructions at the bottom of the code file.');
+      return;
+    }
+
+    tokenClientRef.current = window.google.accounts.oauth2.initTokenClient({
+      client_id: GOOGLE_CLIENT_ID,
+      scope: 'https://www.googleapis.com/auth/calendar.readonly',
+      callback: (response) => {
+        if (response.error) {
+          console.error('Auth error:', response);
+          return;
+        }
+        accessTokenRef.current = response.access_token;
+        setIsSignedIn(true);
+        loadCalendarEvents();
+      },
+    });
+
+    tokenClientRef.current.requestAccessToken();
+  };
+
+  const handleSignOut = () => {
+    if (accessTokenRef.current) {
+      window.google.accounts.oauth2.revoke(accessTokenRef.current);
+      accessTokenRef.current = null;
+    }
+    setIsSignedIn(false);
+    setEvents({ 0: [], 1: [], 2: [] });
+  };
+
+  const loadCalendarEvents = async () => {
+    if (!gapiReady || !accessTokenRef.current) return;
+
+    setLoading(true);
+
+    try {
+      window.gapi.client.setToken({ access_token: accessTokenRef.current });
+      const newEvents = { 0: [], 1: [], 2: [] };
+
+      for (let i = 0; i < 3; i++) {
+        const date = dates[i];
+        const startOfDay = new Date(date);
+        startOfDay.setHours(0, 0, 0, 0);
+        
+        const endOfDay = new Date(date);
+        endOfDay.setHours(23, 59, 59, 999);
+
+        const response = await window.gapi.client.calendar.events.list({
+          calendarId: 'primary',
+          timeMin: startOfDay.toISOString(),
+          timeMax: endOfDay.toISOString(),
+          showDeleted: false,
+          singleEvents: true,
+          orderBy: 'startTime',
+        });
+
+        const items = response.result.items || [];
+
+        for (const item of items) {
+          if (item.location) {
+            const startTime = item.start.dateTime || item.start.date;
+            const endTime = item.end.dateTime || item.end.date;
+            
+            let duration = 60;
+            if (item.start.dateTime && item.end.dateTime) {
+              const start = new Date(item.start.dateTime);
+              const end = new Date(item.end.dateTime);
+              duration = Math.round((end - start) / (1000 * 60));
+            }
+
+            const coords = await geocodeAddress(item.location);
+            
+            if (coords) {
+              newEvents[i].push({
+                id: item.id,
+                name: item.summary || 'Untitled Event',
+                address: item.location,
+                startTime: formatTime(startTime),
+                duration: duration,
+                calendar: 1,
+                date: i,
+                lat: coords.lat,
+                lng: coords.lng,
+                driveTime: '15 min',
+              });
+            }
+          }
+        }
+      }
+
+      setEvents(newEvents);
+    } catch (error) {
+      console.error('Error loading calendar:', error);
+      alert('Error loading calendar. Make sure you granted permission.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const geocodeAddress = async (address) => {
+    if (!window.google || !window.google.maps) return null;
+
+    return new Promise((resolve) => {
+      const geocoder = new window.google.maps.Geocoder();
+      geocoder.geocode({ address: address }, (results, status) => {
+        if (status === 'OK' && results[0]) {
+          resolve({
+            lat: results[0].geometry.location.lat(),
+            lng: results[0].geometry.location.lng(),
+          });
+        } else {
+          resolve(null);
+        }
+      });
+    });
+  };
+
+  const formatTime = (dateTimeString) => {
+    const date = new Date(dateTimeString);
+    return date.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false });
+  };
+
+  useEffect(() => {
+    if (!googleMapRef.current || !window.google) return;
+
+    markersRef.current.forEach(marker => marker.setMap(null));
+    markersRef.current = [];
+
+    const dayEvents = events[selectedDate] || [];
+    if (dayEvents.length === 0) return;
+
+    const bounds = new window.google.maps.LatLngBounds();
+
+    dayEvents.forEach((event, index) => {
+      if (event.lat && event.lng) {
+        const position = new window.google.maps.LatLng(event.lat, event.lng);
+        bounds.extend(position);
+
+        const marker = new window.google.maps.Marker({
+          position: position,
+          map: googleMapRef.current,
+          title: event.name,
+          label: { text: String(index + 1), color: 'white', fontWeight: 'bold' },
+          icon: {
+            path: window.google.maps.SymbolPath.CIRCLE,
+            scale: 15,
+            fillColor: '#3B82F6',
+            fillOpacity: 1,
+            strokeColor: 'white',
+            strokeWeight: 2
+          }
+        });
+
+        const infoContent = `
+          <div style="padding: 8px; font-family: system-ui;">
+            <strong style="font-size: 14px;">${event.name}</strong>
+            <div style="margin-top: 4px; color: #666; font-size: 12px;">
+              <div>📍 ${event.address}</div>
+              <div>🕐 ${event.startTime} (${formatDuration(event.duration)})</div>
+            </div>
+          </div>
+        `;
+        
+        const infoWindow = new window.google.maps.InfoWindow({ content: infoContent });
+        marker.addListener('mouseover', () => infoWindow.open(googleMapRef.current, marker));
+        marker.addListener('mouseout', () => infoWindow.close());
+        markersRef.current.push(marker);
+      }
+    });
+
+    if (markersRef.current.length > 0) {
+      googleMapRef.current.fitBounds(bounds);
+
+      if (markersRef.current.length > 1) {
+        const positions = dayEvents
+          .filter(e => e.lat && e.lng)
+          .map(e => new window.google.maps.LatLng(e.lat, e.lng));
+
+        new window.google.maps.Polyline({
+          path: positions,
+          geodesic: true,
+          strokeColor: '#3B82F6',
+          strokeOpacity: 0.8,
+          strokeWeight: 3,
+          map: googleMapRef.current
+        });
+      }
+    }
+  }, [events, selectedDate]);
+
+  const formatDate = (date) => {
+    return date.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' });
+  };
+
+  const formatDuration = (minutes) => {
+    const hours = Math.floor(minutes / 60);
+    const mins = minutes % 60;
+    if (hours > 0 && mins > 0) return `${hours}h ${mins}m`;
+    if (hours > 0) return `${hours}h`;
+    return `${mins}m`;
+  };
+
+  const dayEvents = events[selectedDate] || [];
+
+  return (
+    <div className="h-screen flex flex-col bg-gray-50">
+      {GOOGLE_CLIENT_ID.includes('YOUR_GOOGLE_CLIENT_ID') && (
+        <div className="bg-yellow-100 border-b border-yellow-300 px-4 py-3 text-sm text-yellow-900">
+          <strong>⚠️ Setup Required:</strong> See instructions at bottom of code to set up Google Calendar API
+        </div>
+      )}
+
+      <div className="bg-white border-b border-gray-200 px-4 flex items-center justify-between">
+        <div className="flex gap-1">
+          {dates.map((date, idx) => (
+            <button
+              key={idx}
+              onClick={() => setSelectedDate(idx)}
+              className={`px-6 py-3 font-medium transition-colors ${
+                selectedDate === idx
+                  ? 'text-blue-600 border-b-2 border-blue-600'
+                  : 'text-gray-600 hover:text-gray-900'
+              }`}
+            >
+              {formatDate(date)}
+            </button>
+          ))}
+        </div>
+
+        <div className="flex items-center gap-2">
+          {isSignedIn ? (
+            <>
+              <button
+                onClick={loadCalendarEvents}
+                disabled={loading}
+                className="flex items-center gap-2 px-3 py-2 text-sm bg-gray-100 text-gray-700 rounded-lg hover:bg-gray-200 transition-colors disabled:opacity-50"
+              >
+                <RefreshCw size={16} className={loading ? 'animate-spin' : ''} />
+              </button>
+              <button
+                onClick={handleSignOut}
+                className="flex items-center gap-2 px-3 py-2 text-sm bg-red-100 text-red-700 rounded-lg hover:bg-red-200 transition-colors"
+              >
+                <LogOut size={16} />
+              </button>
+            </>
+          ) : (
+            <button
+              onClick={handleSignIn}
+              className="flex items-center gap-2 px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition-colors"
+            >
+              <LogIn size={18} />
+              Sign in with Google
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className="flex-1 flex overflow-hidden">
+        <div className="w-1/2 bg-white border-r border-gray-200 flex flex-col">
+          <div className="flex-1 overflow-y-auto p-4">
+            {!isSignedIn ? (
+              <div className="text-center py-12 text-gray-400">
+                <Calendar size={48} className="mx-auto mb-4 opacity-50" />
+                <p className="text-lg mb-2">Sign in to view your calendar</p>
+                <p className="text-sm">Your events with locations will appear here</p>
+              </div>
+            ) : loading ? (
+              <div className="text-center py-12">
+                <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-blue-600 mx-auto mb-4"></div>
+                <p className="text-gray-600">Loading your calendar...</p>
+              </div>
+            ) : dayEvents.length === 0 ? (
+              <div className="text-center py-12 text-gray-400">
+                <Calendar size={48} className="mx-auto mb-2 opacity-50" />
+                <p>No events with locations for this day</p>
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {dayEvents.map((event, idx) => (
+                  <div key={event.id} className="p-3 rounded-lg border-l-4 border-blue-500 bg-gray-50">
+                    <div className="flex items-center gap-3">
+                      <span className="flex items-center justify-center w-6 h-6 rounded-full bg-blue-500 text-white text-sm font-bold">
+                        {idx + 1}
+                      </span>
+                      <div>
+                        <h3 className="font-semibold text-gray-800">{event.name}</h3>
+                        <div className="flex gap-3 text-xs text-gray-500 mt-1">
+                          <span>🚗 {event.driveTime}</span>
+                          <span>⏱️ {formatDuration(event.duration)}</span>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+
+        <div className="w-1/2 relative bg-gray-100">
+          <div ref={mapRef} className="w-full h-full" />
+        </div>
+      </div>
+    </div>
+  );
+};
+
+export default DailyPlanner;
+
+/*
+==============================================
+SETUP INSTRUCTIONS FOR GOOGLE CALENDAR API
+==============================================
+
+1. Go to: https://console.cloud.google.com
+2. Create a new project or select an existing one
+3. Enable the Google Calendar API:
+   - Go to "APIs & Services" > "Library"
+   - Search for "Google Calendar API"
+   - Click "Enable"
+4. Create OAuth credentials:
+   - Go to "APIs & Services" > "Credentials"
+   - Click "Create Credentials" > "OAuth client ID"
+   - Choose "Web application"
+   - Add authorized JavaScript origins:
+     - http://localhost:3000 (for testing)
+     - Your production domain
+   - Add authorized redirect URIs (if needed)
+5. Copy your Client ID
+6. Replace 'YOUR_GOOGLE_CLIENT_ID_HERE' at the top of this file with your actual Client ID
+
+That's it! Then sign in and your calendar events will sync automatically.
+*/
